@@ -5,6 +5,8 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "matplotlib>=3.9.0",
+    "networkx>=3.4",
     "pyobjc-framework-corewlan>=12.1",
     "scapy>=2.7.0",
 ]
