@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Passive WiFi scanner that sniffs beacon frames and displays discovered APs.
+"""Passive WiFi scanner that sniffs beacon frames, discovers APs and stations.
 
 Assumes the interface is already in monitor mode (use monitor.py start first).
 """
 
 import argparse
+import csv
 import os
 import signal
 import sys
@@ -17,7 +18,16 @@ import objc
 # Must enable libpcap BEFORE importing scapy sniff — required for monitor mode on macOS
 import scapy.config
 scapy.config.conf.use_pcap = True
-from scapy.all import Dot11, Dot11Beacon, Dot11Elt, RadioTap, sniff
+from scapy.all import (
+    Dot11,
+    Dot11AssoReq,
+    Dot11Beacon,
+    Dot11Elt,
+    Dot11ProbeReq,
+    Dot11ReassoReq,
+    RadioTap,
+    sniff,
+)
 
 # Load CoreWLAN framework (needed for channel hopping)
 objc.loadBundle(
@@ -28,9 +38,12 @@ objc.loadBundle(
 
 # Global state
 aps = {}
+stations = {}
 aps_lock = threading.Lock()
 stop_event = threading.Event()
 scan_start = None
+
+BROADCAST_MACS = {"ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"}
 
 CHANNELS_2GHZ = list(range(1, 12))
 CHANNELS_5GHZ = [
@@ -126,37 +139,42 @@ def parse_encryption(packet):
     return "WEP"
 
 
+def _record_station(client_mac, bssid, signal_strength, probed_ssid=None):
+    """Record or update a station entry. Caller must hold aps_lock."""
+    client_mac = client_mac.upper()
+    if client_mac.lower() in BROADCAST_MACS:
+        return
+
+    if bssid:
+        bssid = bssid.upper()
+        if bssid.lower() in BROADCAST_MACS:
+            bssid = None
+
+    if client_mac in stations:
+        entry = stations[client_mac]
+        if bssid:
+            entry["bssid"] = bssid
+        if signal_strength:
+            entry["signal"] = signal_strength
+        entry["last_seen"] = datetime.now()
+        if probed_ssid and probed_ssid not in entry["probed_ssids"]:
+            entry["probed_ssids"].append(probed_ssid)
+    else:
+        stations[client_mac] = {
+            "mac": client_mac,
+            "bssid": bssid,
+            "signal": signal_strength,
+            "last_seen": datetime.now(),
+            "probed_ssids": [probed_ssid] if probed_ssid else [],
+        }
+
+
 def packet_handler(packet):
-    """Process a sniffed beacon frame."""
-    if not packet.haslayer(Dot11Beacon):
+    """Process sniffed frames for AP and station discovery."""
+    if not packet.haslayer(Dot11):
         return
 
-    bssid = packet[Dot11].addr3
-    if not bssid:
-        return
-
-    # Extract SSID
-    ssid = ""
-    elt = packet[Dot11Elt]
-    if elt and elt.ID == 0:
-        try:
-            ssid = elt.info.decode("utf-8", errors="replace")
-        except Exception:
-            ssid = ""
-    if not ssid:
-        ssid = "<hidden>"
-
-    # Extract channel from DS Parameter Set (IE id 3)
-    channel = 0
-    elt_iter = packet[Dot11Elt]
-    while elt_iter:
-        if elt_iter.ID == 3:
-            try:
-                channel = int.from_bytes(elt_iter.info[:1], "little")
-            except Exception:
-                pass
-            break
-        elt_iter = elt_iter.payload.getlayer(Dot11Elt)
+    dot11 = packet[Dot11]
 
     # Extract signal strength from RadioTap
     signal_strength = 0
@@ -166,24 +184,97 @@ def packet_handler(packet):
         except Exception:
             signal_strength = 0
 
-    # Extract encryption
-    encryption = parse_encryption(packet)
+    # --- Beacon frames: AP discovery ---
+    if packet.haslayer(Dot11Beacon):
+        bssid = dot11.addr3
+        if not bssid:
+            return
 
-    ap_info = {
-        "ssid": ssid,
-        "bssid": bssid.upper(),
-        "channel": channel,
-        "signal": signal_strength,
-        "encryption": encryption,
-        "last_seen": datetime.now(),
-    }
+        ssid = ""
+        elt = packet[Dot11Elt]
+        if elt and elt.ID == 0:
+            try:
+                ssid = elt.info.decode("utf-8", errors="replace")
+            except Exception:
+                ssid = ""
+        if not ssid:
+            ssid = "<hidden>"
 
-    with aps_lock:
-        aps[bssid.upper()] = ap_info
+        channel = 0
+        elt_iter = packet[Dot11Elt]
+        while elt_iter:
+            if elt_iter.ID == 3:
+                try:
+                    channel = int.from_bytes(elt_iter.info[:1], "little")
+                except Exception:
+                    pass
+                break
+            elt_iter = elt_iter.payload.getlayer(Dot11Elt)
+
+        encryption = parse_encryption(packet)
+
+        ap_info = {
+            "ssid": ssid,
+            "bssid": bssid.upper(),
+            "channel": channel,
+            "signal": signal_strength,
+            "encryption": encryption,
+            "last_seen": datetime.now(),
+        }
+
+        with aps_lock:
+            aps[bssid.upper()] = ap_info
+        return
+
+    # --- Probe requests: client probing for SSIDs ---
+    if packet.haslayer(Dot11ProbeReq):
+        client_mac = dot11.addr2
+        if not client_mac:
+            return
+        probed_ssid = None
+        if packet.haslayer(Dot11Elt):
+            elt = packet[Dot11Elt]
+            if elt and elt.ID == 0 and elt.info:
+                try:
+                    probed_ssid = elt.info.decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+        with aps_lock:
+            _record_station(client_mac, None, signal_strength, probed_ssid)
+        return
+
+    # --- Association / reassociation requests: client associating to AP ---
+    if packet.haslayer(Dot11AssoReq) or packet.haslayer(Dot11ReassoReq):
+        client_mac = dot11.addr2
+        bssid = dot11.addr1
+        if client_mac and bssid:
+            with aps_lock:
+                _record_station(client_mac, bssid, signal_strength)
+        return
+
+    # --- Data frames (type 2): detect client from addressing ---
+    frame_type = dot11.type
+    if frame_type == 2:
+        ds_bits = dot11.FCfield & 0x3  # to-DS and from-DS bits
+        client_mac = None
+        bssid = None
+
+        if ds_bits == 0x1:
+            # To-DS: addr1=BSSID, addr2=client
+            bssid = dot11.addr1
+            client_mac = dot11.addr2
+        elif ds_bits == 0x2:
+            # From-DS: addr1=client, addr2=BSSID
+            client_mac = dot11.addr1
+            bssid = dot11.addr2
+
+        if client_mac:
+            with aps_lock:
+                _record_station(client_mac, bssid, signal_strength)
 
 
 def display_loop():
-    """Refresh the terminal display with the AP table."""
+    """Refresh the terminal display with AP and station tables."""
     while not stop_event.is_set():
         stop_event.wait(1.5)
         if stop_event.is_set():
@@ -191,6 +282,7 @@ def display_loop():
 
         with aps_lock:
             ap_list = sorted(aps.values(), key=lambda a: a["signal"], reverse=True)
+            sta_list = sorted(stations.values(), key=lambda s: s["last_seen"], reverse=True)
 
         elapsed = int(time.time() - scan_start)
         mins, secs = divmod(elapsed, 60)
@@ -198,7 +290,7 @@ def display_loop():
         # Build output
         lines = []
         lines.append("\033[2J\033[H")  # clear screen + move cursor home
-        lines.append(f"  WiFi Scanner | APs found: {len(ap_list)} | Scan time: {mins:02d}:{secs:02d}")
+        lines.append(f"  WiFi Scanner | APs: {len(ap_list)} | Stations: {len(sta_list)} | Scan time: {mins:02d}:{secs:02d}")
         lines.append(f"  {'-' * 90}")
         header = f"  {'SSID':<32} {'BSSID':<19} {'CH':>3} {'Signal':>7} {'Encryption':<16} {'Last Seen':<10}"
         lines.append(header)
@@ -211,16 +303,64 @@ def display_loop():
             line = f"  {ssid_display:<32} {ap['bssid']:<19} {ap['channel']:>3} {sig:>7} {ap['encryption']:<16} {seen:<10}"
             lines.append(line)
 
+        # Stations table
+        lines.append("")
+        lines.append(f"  Stations (Clients)")
+        lines.append(f"  {'-' * 90}")
+        sta_header = f"  {'CLIENT MAC':<20} {'BSSID (AP)':<20} {'Signal':>7}  {'Probed SSIDs':<24} {'Last Seen':<10}"
+        lines.append(sta_header)
+        lines.append(f"  {'-' * 90}")
+
+        for sta in sta_list:
+            bssid_display = sta["bssid"] if sta["bssid"] else "(not associated)"
+            sig = f"{sta['signal']} dBm" if sta["signal"] else "N/A"
+            probed = ", ".join(sta["probed_ssids"][:3]) if sta["probed_ssids"] else ""
+            seen = sta["last_seen"].strftime("%H:%M:%S")
+            line = f"  {sta['mac']:<20} {bssid_display:<20} {sig:>7}  {probed:<24} {seen:<10}"
+            lines.append(line)
+
         lines.append(f"\n  Press Ctrl+C to stop scanning.")
         sys.stdout.write("\n".join(lines) + "\n")
         sys.stdout.flush()
+
+
+def save_csv(prefix):
+    """Save APs and stations to CSV files."""
+    with aps_lock:
+        ap_list = list(aps.values())
+        sta_list = list(stations.values())
+
+    aps_file = f"{prefix}_aps.csv"
+    with open(aps_file, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["SSID", "BSSID", "Channel", "Signal", "Encryption", "Last Seen"])
+        for ap in ap_list:
+            writer.writerow([
+                ap["ssid"], ap["bssid"], ap["channel"],
+                ap["signal"], ap["encryption"],
+                ap["last_seen"].strftime("%Y-%m-%d %H:%M:%S"),
+            ])
+    print(f"[*] Saved {len(ap_list)} APs to {aps_file}")
+
+    sta_file = f"{prefix}_stations.csv"
+    with open(sta_file, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Client MAC", "BSSID", "Signal", "Probed SSIDs", "Last Seen"])
+        for sta in sta_list:
+            writer.writerow([
+                sta["mac"], sta["bssid"] or "",
+                sta["signal"],
+                ", ".join(sta["probed_ssids"]),
+                sta["last_seen"].strftime("%Y-%m-%d %H:%M:%S"),
+            ])
+    print(f"[*] Saved {len(sta_list)} stations to {sta_file}")
 
 
 def main():
     global scan_start
 
     parser = argparse.ArgumentParser(
-        description="Passive WiFi beacon scanner — sniffs beacon frames and displays discovered access points.",
+        description="Passive WiFi scanner — discovers access points and client stations.",
         epilog=(
             "prerequisite:\n"
             "  Enable monitor mode first:  sudo uv run python monitor.py start\n"
@@ -230,6 +370,7 @@ def main():
             "  sudo uv run python scanner.py --5ghz           # include 5GHz channels\n"
             "  sudo uv run python scanner.py -c 6             # lock to channel 6\n"
             "  sudo uv run python scanner.py -i en1 --5ghz    # use specific interface\n"
+            "  sudo uv run python scanner.py -o scan_results  # export to CSV on exit\n"
             "\n"
             "stop:\n"
             "  Press Ctrl+C to stop scanning.\n"
@@ -240,6 +381,8 @@ def main():
     parser.add_argument("--interface", "-i", default=None, help="Wireless interface (default: auto-detect)")
     parser.add_argument("--channel", "-c", type=int, default=None, help="Lock to a specific channel (default: hop)")
     parser.add_argument("--5ghz", dest="include_5ghz", action="store_true", help="Include 5GHz channels when hopping")
+    parser.add_argument("--output", "-o", default=None, metavar="PREFIX",
+                        help="Save results to CSV files: PREFIX_aps.csv and PREFIX_stations.csv")
 
     if len(sys.argv) == 1:
         parser.print_help()
@@ -299,7 +442,10 @@ def main():
 
     # Final summary
     with aps_lock:
-        print(f"\n[*] Scan complete. {len(aps)} access points discovered.")
+        print(f"\n[*] Scan complete. {len(aps)} APs and {len(stations)} stations discovered.")
+
+    if args.output:
+        save_csv(args.output)
 
 
 if __name__ == "__main__":
